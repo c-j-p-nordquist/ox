@@ -21,17 +21,30 @@ use crate::provider::{self, Sources};
 struct Slot<V> {
     value: Mutex<Option<(Instant, Arc<V>)>>,
     fetching: tokio::sync::Mutex<()>,
+    /// Consecutive failed fetches and when the last one failed: background refreshes back off.
+    failures: Mutex<(u32, Option<Instant>)>,
 }
 
 /// TTL cache with per-key fetch de-duplication and stale-on-error fallback.
 pub struct Cache<K, V> {
     ttl: Duration,
+    /// How old a value may be and still stand in when a fetch fails (`None` = any age).
+    max_stale: Option<Duration>,
     slots: Mutex<HashMap<K, Arc<Slot<V>>>>,
 }
 
+/// Longest wait between background retries of a failing fetch.
+const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
 impl<K: Eq + Hash + Clone, V> Cache<K, V> {
     pub fn new(ttl: Duration) -> Self {
-        Self { ttl, slots: Mutex::new(HashMap::new()) }
+        Self { ttl, max_stale: None, slots: Mutex::new(HashMap::new()) }
+    }
+
+    /// Refuse to serve a value older than `max` when a fetch fails: the error surfaces instead.
+    pub fn with_max_stale(mut self, max: Duration) -> Self {
+        self.max_stale = Some(max);
+        self
     }
 
     fn slot(&self, key: &K) -> Arc<Slot<V>> {
@@ -39,12 +52,40 @@ impl<K: Eq + Hash + Clone, V> Cache<K, V> {
             .lock()
             .unwrap()
             .entry(key.clone())
-            .or_insert_with(|| Arc::new(Slot { value: Mutex::new(None), fetching: tokio::sync::Mutex::new(()) }))
+            .or_insert_with(|| {
+                Arc::new(Slot {
+                    value: Mutex::new(None),
+                    fetching: tokio::sync::Mutex::new(()),
+                    failures: Mutex::new((0, None)),
+                })
+            })
             .clone()
     }
 
     fn fresh(&self, slot: &Slot<V>) -> Option<Arc<V>> {
         slot.value.lock().unwrap().as_ref().filter(|(t, _)| t.elapsed() < self.ttl).map(|(_, v)| v.clone())
+    }
+
+    fn stored(&self, slot: &Slot<V>, v: V) -> Arc<V> {
+        let v = Arc::new(v);
+        *slot.value.lock().unwrap() = Some((Instant::now(), v.clone()));
+        *slot.failures.lock().unwrap() = (0, None);
+        v
+    }
+
+    fn failed(&self, slot: &Slot<V>) {
+        let mut f = slot.failures.lock().unwrap();
+        *f = (f.0.saturating_add(1), Some(Instant::now()));
+    }
+
+    /// How long background refreshes wait after `failures` consecutive failures: the TTL
+    /// (at least 30 s), doubling per failure, capped at [`MAX_BACKOFF`].
+    fn backoff(&self, failures: u32) -> Duration {
+        if failures == 0 {
+            return Duration::ZERO;
+        }
+        let base = self.ttl.max(Duration::from_secs(30));
+        base.saturating_mul(1 << (failures - 1).min(10)).min(MAX_BACKOFF)
     }
 
     pub async fn get<F, Fut>(&self, key: &K, fetch: F) -> Result<Arc<V>>
@@ -61,16 +102,23 @@ impl<K: Eq + Hash + Clone, V> Cache<K, V> {
             return Ok(v);
         }
         match fetch().await {
-            Ok(v) => {
-                let v = Arc::new(v);
-                *slot.value.lock().unwrap() = Some((Instant::now(), v.clone()));
-                Ok(v)
+            Ok(v) => Ok(self.stored(&slot, v)),
+            Err(e) => {
+                self.failed(&slot);
+                let old = slot.value.lock().unwrap().clone();
+                match old {
+                    Some((t, v)) if self.max_stale.is_none_or(|m| t.elapsed() <= m) => Ok(v),
+                    Some((t, _)) => {
+                        Err(e.context(format!("refusing the cached copy: fetched {} ago", fmt_age(t.elapsed()))))
+                    }
+                    None => Err(e),
+                }
             }
-            Err(e) => slot.value.lock().unwrap().as_ref().map(|(_, v)| v.clone()).ok_or(e),
         }
     }
 
     /// Refetch in the background without blocking readers, who keep seeing the old value.
+    /// After failures it backs off rather than retrying on every tick.
     pub async fn refresh<F, Fut>(&self, key: &K, fetch: F)
     where
         F: FnOnce() -> Fut,
@@ -78,8 +126,15 @@ impl<K: Eq + Hash + Clone, V> Cache<K, V> {
     {
         let slot = self.slot(key);
         let Ok(_guard) = slot.fetching.try_lock() else { return };
-        if let Ok(v) = fetch().await {
-            *slot.value.lock().unwrap() = Some((Instant::now(), Arc::new(v)));
+        let (n, last) = *slot.failures.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < self.backoff(n)) {
+            return;
+        }
+        match fetch().await {
+            Ok(v) => {
+                self.stored(&slot, v);
+            }
+            Err(_) => self.failed(&slot),
         }
     }
 
@@ -117,6 +172,15 @@ impl<K: Eq + Hash + Clone, V> Cache<K, V> {
             .filter(|(_, s)| s.value.lock().unwrap().is_some())
             .map(|(k, _)| k.clone())
             .collect()
+    }
+}
+
+fn fmt_age(d: Duration) -> String {
+    match d.as_secs() {
+        s if s < 120 => format!("{s}s"),
+        s if s < 2 * 3600 => format!("{}m", s / 60),
+        s if s < 2 * 86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
     }
 }
 
@@ -163,7 +227,9 @@ impl Engine {
     pub fn new(cfg: Config) -> Result<Arc<Self>> {
         let sources = provider::build(&cfg.providers)?;
         Ok(Arc::new(Self {
-            chains: Cache::new(Duration::from_secs(cfg.cache.chain_secs)),
+            // A failed chain fetch may fall back on a copy up to 15 minutes old (a delayed feed
+            // anyway); older, the error surfaces rather than weeks-old levels.
+            chains: Cache::new(Duration::from_secs(cfg.cache.chain_secs)).with_max_stale(CHAIN_MAX_STALE),
             bars: Cache::new(Duration::from_secs(cfg.cache.bars_secs)),
             quotes: Cache::new(Duration::from_secs(cfg.cache.quote_secs)),
             live: Cache::new(Duration::from_secs(3)),
@@ -1007,6 +1073,9 @@ impl Engine {
     }
 }
 
+/// Oldest cached chain served when a fetch fails.
+const CHAIN_MAX_STALE: Duration = Duration::from_secs(15 * 60);
+
 /// Chain requests in flight at once: CBOE answers 429 when a review or brief asks for dozens.
 static CHAIN_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
@@ -1034,4 +1103,44 @@ async fn fetch_chain(src: Arc<dyn provider::ChainSource>, sym: String, r: f64) -
     })
     .await
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test]
+    async fn stale_fallback_is_bounded() {
+        let cache: Cache<&str, u32> = Cache::new(Duration::ZERO).with_max_stale(Duration::from_millis(50));
+        assert_eq!(*cache.get(&"k", || async { Ok(1) }).await.unwrap(), 1);
+        // Fetch fails while the copy is young: the copy stands in.
+        assert_eq!(*cache.get(&"k", || async { anyhow::bail!("down") }).await.unwrap(), 1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Too old: the failure surfaces, naming the copy's age.
+        let e = cache.get(&"k", || async { anyhow::bail!("down") }).await.unwrap_err();
+        assert!(format!("{e:#}").contains("refusing the cached copy"), "{e:#}");
+        // Unbounded caches keep the old behaviour.
+        let any: Cache<&str, u32> = Cache::new(Duration::ZERO);
+        any.insert(&"k", 7);
+        assert_eq!(*any.get(&"k", || async { anyhow::bail!("down") }).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn failing_refresh_backs_off() {
+        let cache: Cache<&str, u32> = Cache::new(Duration::from_secs(30));
+        let calls = AtomicU32::new(0);
+        let fail = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("blocked")
+        };
+        for _ in 0..5 {
+            cache.refresh(&"k", fail).await;
+        }
+        // One attempt, then the 30 s backoff holds off the prefetch loop's every-tick retries.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.backoff(1), Duration::from_secs(30));
+        assert_eq!(cache.backoff(3), Duration::from_secs(120));
+        assert_eq!(cache.backoff(30), MAX_BACKOFF);
+    }
 }

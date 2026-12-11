@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use chrono::NaiveDateTime;
 use serde::Deserialize;
 
-use super::{is_index, ChainSource};
+use super::{is_index, Blocked, ChainSource};
 use crate::analytics::market::Freshness;
 use crate::model::{parse_occ, ChainSnapshot, OptionContract};
 
@@ -132,8 +132,14 @@ impl ChainSource for Cboe {
         let sym = symbol.to_ascii_uppercase();
         let path = if is_index(&sym) { format!("_{sym}") } else { sym.clone() };
         let resp = self.http.get(format!("{BASE}/{path}.json")).send().await.context("requesting CBOE chain")?;
-        if resp.status() == reqwest::StatusCode::FORBIDDEN || resp.status() == reqwest::StatusCode::NOT_FOUND {
-            bail!("CBOE has no option chain for {sym}");
+        match resp.status() {
+            // CBOE's Cloudflare answers 403 with "Sorry, you have been blocked" when it refuses a
+            // client, for every symbol; a symbol without options is a 404.
+            reqwest::StatusCode::FORBIDDEN => {
+                return Err(Blocked(format!("CBOE refused the request for {sym} (HTTP 403: its firewall blocks this client)")).into())
+            }
+            reqwest::StatusCode::NOT_FOUND => bail!("CBOE has no option chain for {sym}"),
+            _ => {}
         }
         let body = resp.error_for_status()?.bytes().await?;
         tokio::task::spawn_blocking(move || parse(&sym, &body)).await?

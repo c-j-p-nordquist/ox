@@ -36,6 +36,9 @@ pub struct GexReport {
     pub as_of: i64,
     #[serde(flatten)]
     pub freshness: super::market::Freshness,
+    /// Chain provider the report was computed from (e.g. "cboe", "nasdaq").
+    #[serde(default)]
+    pub source: String,
     /// Only expirations with DTE <= this were included (`None` = all).
     pub max_dte: Option<u32>,
     pub expirations: usize,
@@ -116,6 +119,7 @@ pub fn compute(chain: &ChainSnapshot, now: DateTime<Utc>, r: f64, max_dte: Optio
         underlying: chain.underlying.clone(),
         spot: s,
         as_of: chain.as_of,
+        source: chain.source.clone(),
         freshness: chain.freshness,
         max_dte,
         expirations: expirations.len(),

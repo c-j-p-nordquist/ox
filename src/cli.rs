@@ -170,7 +170,7 @@ pub async fn gex(client: &Client, symbol: String, max_dte: Option<u32>, rows: us
         by_sign(g.total_gex, &signed_big(g.total_gex)),
         g.expirations,
         max_dte.map(|d| format!(", ≤{d} DTE")).unwrap_or_default(),
-        source_line("cboe", true, &g.freshness)
+        source_line(&g.source, true, &g.freshness)
     );
     println!(
         "zero gamma {}   call wall {}   put wall {}",
@@ -228,7 +228,7 @@ pub async fn gex_map(client: &Client, symbol: String, max_dte: Option<u32>, rows
         by_sign(g.total_gex, &signed_big(g.total_gex)),
         g.expirations,
         max_dte.map(|d| format!(", ≤{d} DTE")).unwrap_or_default(),
-        source_line("cboe", true, &g.freshness)
+        source_line(&g.source, true, &g.freshness)
     );
     for line in &m.read {
         println!("  {}", dim(line));

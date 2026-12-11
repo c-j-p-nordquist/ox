@@ -180,7 +180,7 @@ benchmarks = ["SPY", "QQQ"]
 lookback_days = 252
 
 [providers]
-chains = "cboe"
+chains = "cboe,nasdaq"       # tried in order; a later one covers for a failed one
 bars = "yahoo"
 quotes = "yahoo"
 ```
@@ -190,13 +190,15 @@ quotes = "yahoo"
 | Data | Default source | Notes |
 |---|---|---|
 | Option chains (IV, Greeks, OI) | CBOE delayed quotes | ~15 min delay; US-listed equities, ETFs and indices |
+| Option chains, fallback | Nasdaq | when CBOE fails or blocks you; bid/ask/OI only (ox derives IV and Greeks); stocks, ETFs and NDX, not SPX |
 | Daily and intraday bars, quotes | Yahoo Finance | delayed per exchange rules |
 | Real-time quote, earnings dates | Nasdaq | the symbol in focus only |
 
 These are free public endpoints, fetched directly from your machine, for personal use. They are
 not official APIs: they can change, rate-limit or disappear, and ox will need an update when they
 do (`ox-update`). Option quotes outside market hours are from the last close; ox says so, and you
-can push live quotes from your broker with `ox ingest quotes`.
+can push live quotes from your broker with `ox ingest quotes`. When a chain fetch fails, ox serves
+the cached copy for at most 15 minutes, then errors rather than show outdated levels.
 
 Providers sit behind small traits (`src/provider/mod.rs`), so a licensed or real-time source can
 be added without touching the analytics. Contributions welcome.

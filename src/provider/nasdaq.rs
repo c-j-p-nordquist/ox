@@ -1,5 +1,7 @@
 //! Nasdaq public quote API: real-time last trade including pre- and post-market (one symbol per
-//! request), and next earnings dates. Unofficial and keyless; used for the symbol in focus only.
+//! request), next earnings dates, and delayed option chains (bid/ask/last/volume/open interest,
+//! no IV or Greeks: `analytics::enrich` derives those). Unofficial and keyless. Chains cover
+//! stocks, ETFs and NDX, not CBOE-only indices such as SPX; used as the fallback after CBOE.
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -7,9 +9,9 @@ use chrono::{NaiveDate, NaiveDateTime, TimeZone};
 use chrono_tz::America::New_York;
 use serde::Deserialize;
 
-use super::{Earnings, EventSource, QuoteSource};
-use crate::analytics::market::Session;
-use crate::model::Quote;
+use super::{is_index, ChainSource, Earnings, EventSource, QuoteSource};
+use crate::analytics::market::{Freshness, Session};
+use crate::model::{parse_occ, ChainSnapshot, OptionContract, Quote, Right};
 
 const BASE: &str = "https://api.nasdaq.com/api";
 
@@ -48,6 +50,9 @@ struct Info {
     symbol: Option<String>,
     market_status: Option<String>,
     primary_data: Primary,
+    /// The last regular-session trade while the primary data is pre- or post-market.
+    #[serde(default)]
+    secondary_data: Option<Primary>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +87,133 @@ struct SurpriseTable {
 #[serde(rename_all = "camelCase")]
 struct SurpriseRow {
     date_reported: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChainData {
+    /// "LAST TRADE: $649.37 (AS OF DEC 11, 2026)" or "LATEST INDEX VALUE: 25,980.12 (AS OF ...)":
+    /// the last regular-session price, which the option quotes go with.
+    last_trade: Option<String>,
+    table: Option<ChainTable>,
+}
+
+#[derive(Deserialize)]
+struct ChainTable {
+    #[serde(default)]
+    rows: Vec<ChainRow>,
+}
+
+/// One strike of one expiry: call and put side by side.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChainRow {
+    #[serde(rename = "c_Last")]
+    c_last: Option<String>,
+    #[serde(rename = "c_Bid")]
+    c_bid: Option<String>,
+    #[serde(rename = "c_Ask")]
+    c_ask: Option<String>,
+    #[serde(rename = "c_Volume")]
+    c_volume: Option<String>,
+    #[serde(rename = "c_Openinterest")]
+    c_open_interest: Option<String>,
+    #[serde(rename = "p_Last")]
+    p_last: Option<String>,
+    #[serde(rename = "p_Bid")]
+    p_bid: Option<String>,
+    #[serde(rename = "p_Ask")]
+    p_ask: Option<String>,
+    #[serde(rename = "p_Volume")]
+    p_volume: Option<String>,
+    #[serde(rename = "p_Openinterest")]
+    p_open_interest: Option<String>,
+    /// ".../call-put-options/meta--261211c00100000": the call's OCC symbol, root padded with '-'.
+    /// Expiry-group header rows have none.
+    #[serde(rename = "drillDownURL")]
+    drill_down_url: Option<String>,
+}
+
+/// The call's OCC symbol from a row's drill-down link, e.g. `META261211C00100000`.
+fn call_occ(url: &str) -> Option<String> {
+    let last = url.rsplit('/').next()?;
+    let root = last.split('-').next().filter(|r| !r.is_empty())?;
+    let tail = last.rsplit('-').next().filter(|t| t.len() == 15)?;
+    Some(format!("{root}{tail}").to_ascii_uppercase())
+}
+
+/// The price in "LAST TRADE: $649.37 (AS OF DEC 11, 2026)".
+fn last_trade_price(text: &str) -> Option<f64> {
+    let (_, rest) = text.split_once(':')?;
+    let price = rest.split('(').next()?;
+    num(&Some(price.to_string()))
+}
+
+/// A Nasdaq option-chain response. `spot` and `prev_close` come from the quote endpoint when
+/// known; otherwise the chain's own last regular price stands in for both.
+pub fn parse_chain(
+    underlying: &str,
+    body: &[u8],
+    spot: Option<f64>,
+    prev_close: Option<f64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<ChainSnapshot> {
+    let env: Envelope<ChainData> = serde_json::from_slice(body).context("decoding Nasdaq chain")?;
+    let d = env.data.with_context(|| format!("Nasdaq has no option chain for {underlying}"))?;
+    let close = d.last_trade.as_deref().and_then(last_trade_price).filter(|p| *p > 0.0);
+    let spot = spot.or(close).context("Nasdaq chain has no underlying price")?;
+    let mut contracts = Vec::new();
+    for row in d.table.map(|t| t.rows).unwrap_or_default() {
+        let Some(call) = row.drill_down_url.as_deref().and_then(call_occ) else { continue };
+        let Some((root, expiry, _, strike)) = parse_occ(&call) else { continue };
+        let put = format!("{}P{}", &call[..call.len() - 9], &call[call.len() - 8..]);
+        let sides = [
+            (call, Right::Call, &row.c_bid, &row.c_ask, &row.c_last, &row.c_volume, &row.c_open_interest),
+            (put, Right::Put, &row.p_bid, &row.p_ask, &row.p_last, &row.p_volume, &row.p_open_interest),
+        ];
+        for (symbol, right, bid, ask, last, volume, oi) in sides {
+            let (bid, ask, last) = (num(bid), num(ask), num(last));
+            let oi = num(oi);
+            // "--" everywhere: no listed contract on this side.
+            if bid.is_none() && ask.is_none() && last.is_none() && oi.is_none() {
+                continue;
+            }
+            contracts.push(OptionContract {
+                symbol,
+                root: root.clone(),
+                expiry,
+                right,
+                strike,
+                bid: bid.unwrap_or(0.0),
+                ask: ask.unwrap_or(0.0),
+                last: last.unwrap_or(0.0),
+                iv: 0.0,
+                delta: 0.0,
+                gamma: 0.0,
+                theta: 0.0,
+                vega: 0.0,
+                open_interest: oi.unwrap_or(0.0),
+                volume: num(volume).unwrap_or(0.0),
+                prev_close: 0.0,
+            });
+        }
+    }
+    if contracts.is_empty() {
+        bail!("Nasdaq has no option chain for {underlying}");
+    }
+    let as_of = now.timestamp();
+    Ok(ChainSnapshot {
+        underlying: underlying.to_string(),
+        spot,
+        prev_close: prev_close.unwrap_or(close.unwrap_or(spot)),
+        iv30: None,
+        as_of,
+        source: "nasdaq".into(),
+        delayed: true,
+        freshness: Freshness::assess(as_of, now),
+        regular_close: close,
+        contracts,
+    })
 }
 
 /// Next report estimated from past report dates (newest first): the same quarter a year on
@@ -162,6 +294,43 @@ impl QuoteSource for Nasdaq {
 }
 
 #[async_trait]
+impl ChainSource for Nasdaq {
+    fn name(&self) -> &'static str {
+        "nasdaq"
+    }
+
+    async fn chain(&self, symbol: &str) -> Result<ChainSnapshot> {
+        let sym = symbol.to_ascii_uppercase();
+        let classes: &[&str] = if is_index(&sym) { &["index"] } else { &["stocks", "etf"] };
+        for class in classes {
+            let url = format!(
+                "{BASE}/quote/{sym}/option-chain?assetclass={class}&fromdate=all&todate=undefined\
+                 &excode=oprac&callput=callput&money=all&type=all&limit=100000"
+            );
+            let resp = self.http.get(&url).header("Accept", "application/json").send().await;
+            let body = resp.context("requesting Nasdaq chain")?.error_for_status()?.bytes().await?;
+            // An unknown symbol for this asset class comes back as `"data": null`.
+            if serde_json::from_slice::<Envelope<serde_json::Value>>(&body).map_or(true, |e| e.data.is_none()) {
+                continue;
+            }
+            // The quote gives the live price and the previous regular close; the chain alone
+            // knows only the last regular close.
+            let (spot, prev) = match self.get::<Info>(&format!("{BASE}/quote/{sym}/info?assetclass={class}")).await {
+                Ok(Some(info)) => {
+                    let regular = info.secondary_data.as_ref().unwrap_or(&info.primary_data);
+                    let prev = num(&regular.last_sale_price).zip(num(&regular.net_change)).map(|(l, c)| l - c);
+                    (num(&info.primary_data.last_sale_price), prev)
+                }
+                _ => (None, None),
+            };
+            let now = chrono::Utc::now();
+            return tokio::task::spawn_blocking(move || parse_chain(&sym, &body, spot, prev, now)).await?;
+        }
+        bail!("Nasdaq has no option chain for {sym}")
+    }
+}
+
+#[async_trait]
 impl EventSource for Nasdaq {
     fn name(&self) -> &'static str {
         "nasdaq"
@@ -205,6 +374,39 @@ impl EventSource for Nasdaq {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_chain() {
+        // Trimmed from a real response (11 Dec 2026): header row, a strike with both sides, a
+        // strike whose put side is empty, and an index with a comma in its price.
+        let body = br#"{"data":{"totalRecord":3,"lastTrade":"LAST TRADE: $649.37 (AS OF DEC 11, 2026)","table":{"asOf":null,
+            "rows":[{"expirygroup":"December 11, 2026","expiryDate":null,"c_Last":null,"c_Bid":null,"c_Ask":null,"c_Volume":null,
+              "c_Openinterest":null,"strike":null,"p_Last":null,"p_Bid":null,"p_Ask":null,"p_Volume":null,"p_Openinterest":null,"drillDownURL":null},
+             {"expirygroup":"","expiryDate":"Dec 11","c_Last":"566.05","c_Change":"21.44","c_Bid":"547.40","c_Ask":"551.00","c_Volume":"2",
+              "c_Openinterest":"3","strike":"100.00","p_Last":"0.01","p_Bid":"--","p_Ask":"0.01","p_Volume":"1","p_Openinterest":"1,202",
+              "drillDownURL":"/market-activity/stocks/meta/option-chain/call-put-options/meta--261211c00100000"},
+             {"expirygroup":"","expiryDate":"Dec 11","c_Last":"--","c_Bid":"2.10","c_Ask":"2.30","c_Volume":"--","c_Openinterest":"40",
+              "strike":"652.50","p_Last":"--","p_Bid":"--","p_Ask":"--","p_Volume":"--","p_Openinterest":"--",
+              "drillDownURL":"/market-activity/stocks/meta/option-chain/call-put-options/meta--261211c00652500"}]}},
+            "message":null,"status":{"rCode":200}}"#;
+        let now = chrono::Utc::now();
+        let c = parse_chain("META", body, Some(638.41), Some(651.17), now).unwrap();
+        assert_eq!((c.spot, c.prev_close, c.regular_close), (638.41, 651.17, Some(649.37)));
+        assert_eq!(c.source, "nasdaq");
+        assert_eq!(c.contracts.len(), 3);
+        let put = &c.contracts[1];
+        assert_eq!(put.symbol, "META261211P00100000");
+        assert_eq!((put.right, put.strike, put.bid, put.ask, put.open_interest), (Right::Put, 100.0, 0.0, 0.01, 1202.0));
+        assert_eq!(put.expiry, NaiveDate::from_ymd_opt(2026, 12, 11).unwrap());
+        assert_eq!(c.contracts[2].symbol, "META261211C00652500");
+        assert_eq!(c.contracts[2].strike, 652.5);
+        // Without a quote, the chain's last regular price stands in.
+        let c = parse_chain("META", body, None, None, now).unwrap();
+        assert_eq!((c.spot, c.prev_close), (649.37, 649.37));
+
+        assert_eq!(last_trade_price("LATEST INDEX VALUE: 25,980.12 (AS OF DEC 10, 2026)"), Some(25980.12));
+        assert!(parse_chain("SPX", br#"{"data":null,"status":{"rCode":400}}"#, None, None, now).is_err());
+    }
 
     #[test]
     fn parses_fields() {

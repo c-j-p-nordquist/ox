@@ -7,7 +7,7 @@ must be for each to break even. It never says whether to trade. Claude is the ma
 ## Architecture
 
 - `provider/` — data sources behind three traits (`ChainSource`, `BarSource`, `QuoteSource`) so
-  providers can be mixed. Free defaults: `cboe` (delayed chains with IV/Greeks/OI) and `yahoo`
+  providers can be mixed. Free defaults: `cboe` (delayed chains with IV/Greeks/OI, `nasdaq` as fallback) and `yahoo`
   (bars, quotes). A new real-time provider = implement the traits + register in `provider::build`.
 - `engine.rs` — TTL caches with fetch de-duplication, answers `protocol::Request`. Runs in-process
   or inside the daemon, whose `prefetch_loop` keeps recently used data warm.

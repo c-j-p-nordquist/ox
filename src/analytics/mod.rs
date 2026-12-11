@@ -20,7 +20,8 @@ use market::Freshness;
 
 /// Fill in Greeks for providers that only supply IV (or only prices).
 pub fn enrich(chain: &mut ChainSnapshot, now: DateTime<Utc>, r: f64) {
-    let s = chain.spot;
+    // Invert quotes against the underlying price they were taken at (the close, pre-market).
+    let s = chain.quote_spot();
     for c in &mut chain.contracts {
         let t = bs::years_to_expiry(c.expiry, now);
         if c.iv <= 0.0 {

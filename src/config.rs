@@ -83,7 +83,7 @@ impl Default for Config {
 impl Default for Providers {
     fn default() -> Self {
         Self {
-            chains: "cboe".into(),
+            chains: "cboe,nasdaq".into(),
             bars: "yahoo".into(),
             quotes: "yahoo".into(),
             live_quotes: "nasdaq".into(),
